@@ -1,4 +1,5 @@
 import copy
+import ssl
 
 import pytest
 
@@ -7,6 +8,7 @@ from mitmproxy.addons.proxyauth import ProxyAuth
 from mitmproxy.connection import Client
 from mitmproxy.connection import ConnectionState
 from mitmproxy.connection import Server
+from mitmproxy.http import HTTPFlow
 from mitmproxy.proxy import layers
 from mitmproxy.proxy.commands import CloseConnection
 from mitmproxy.proxy.commands import Log
@@ -24,19 +26,25 @@ from mitmproxy.proxy.layers import quic
 from mitmproxy.proxy.layers import tcp
 from mitmproxy.proxy.layers import tls
 from mitmproxy.proxy.layers import udp
+from mitmproxy.proxy.layers.dns import pack_message
 from mitmproxy.proxy.layers.http import HTTPMode
+from mitmproxy.proxy.layers.http._hooks import HttpConnectUpstreamHook
 from mitmproxy.proxy.layers.tcp import TcpMessageHook
 from mitmproxy.proxy.layers.tcp import TcpStartHook
+from mitmproxy.proxy.layers.tls import ClientHelloData
 from mitmproxy.proxy.layers.tls import ClientTLSLayer
+from mitmproxy.proxy.layers.tls import TlsClienthelloHook
 from mitmproxy.proxy.layers.tls import TlsStartClientHook
 from mitmproxy.proxy.layers.tls import TlsStartServerHook
 from mitmproxy.proxy.mode_specs import ProxyMode
 from mitmproxy.tcp import TCPFlow
 from mitmproxy.test import taddons
 from mitmproxy.test import tflow
+from mitmproxy.test import tutils
 from mitmproxy.udp import UDPFlow
 from test.mitmproxy.proxy.layers.test_tls import reply_tls_start_client
 from test.mitmproxy.proxy.layers.test_tls import reply_tls_start_server
+from test.mitmproxy.proxy.layers.test_tls import SSLTest
 from test.mitmproxy.proxy.tutils import Placeholder
 from test.mitmproxy.proxy.tutils import Playbook
 from test.mitmproxy.proxy.tutils import reply
@@ -372,6 +380,204 @@ def test_transparent_eager_connect_failure(tctx: Context):
         << CloseConnection(tctx.client)
         >> ConnectionClosed(tctx.client)
     )
+
+
+@pytest.mark.parametrize("connection_strategy", ["eager", "lazy"])
+def test_transparent_upstream_tcp(tctx: Context, connection_strategy):
+    """With transparent_upstream, a raw TCP connection goes through a CONNECT to the upstream proxy."""
+    tctx.options.connection_strategy = connection_strategy
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.server.address = ("10.1.2.3", 22)
+    upstream = Placeholder(Server)
+
+    assert (
+        # No eager connection: it would bypass the tunnel.
+        Playbook(modes.TransparentProxy(tctx), hooks=False)
+        >> DataReceived(tctx.client, b"hello")
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(tcp.TCPLayer)
+        << OpenConnection(upstream)
+        >> reply(None)
+        << SendData(
+            upstream, b"CONNECT 10.1.2.3:22 HTTP/1.1\r\nHost: 10.1.2.3:22\r\n\r\n"
+        )
+        >> DataReceived(upstream, b"HTTP/1.1 200 Connection established\r\n\r\n")
+        << SendData(upstream, b"hello")
+        >> DataReceived(upstream, b"world")
+        << SendData(tctx.client, b"world")
+    )
+    assert upstream().address == ("proxy", 3128)
+    assert tctx.server.address == ("10.1.2.3", 22)
+    assert tctx.server.via == ("http", ("proxy", 3128))
+
+
+def test_transparent_upstream_https(tctx: Context):
+    """An https:// upstream gets a TLS connection, with the proxy's name as SNI, before the CONNECT."""
+    tctx.options.transparent_upstream = "https://proxy:3128"
+    tctx.server.address = ("10.1.2.3", 22)
+    upstream = Placeholder(Server)
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx), hooks=False)
+        >> DataReceived(tctx.client, b"hello")
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(tcp.TCPLayer)
+        << OpenConnection(upstream)
+        >> reply(None)
+        << TlsStartServerHook(Placeholder())
+        >> reply_tls_start_server()
+        << SendData(upstream, Placeholder(bytes))
+    )
+    assert upstream().address == ("proxy", 3128)
+    assert upstream().sni == "proxy"
+
+
+def test_transparent_upstream_refused(tctx: Context):
+    """The client is closed when the upstream proxy refuses the CONNECT."""
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.server.address = ("10.1.2.3", 22)
+    upstream = Placeholder(Server)
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx), hooks=False)
+        >> DataReceived(tctx.client, b"hello")
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(tcp.TCPLayer)
+        << OpenConnection(upstream)
+        >> reply(None)
+        << SendData(upstream, Placeholder(bytes))
+        >> DataReceived(upstream, b"HTTP/1.1 403 Forbidden\r\n\r\n")
+        << CloseConnection(upstream)
+        << CloseConnection(tctx.client)
+    )
+
+
+def test_transparent_upstream_http(tctx: Context):
+    """Plain HTTP from a transparent mode goes through a CONNECT to the upstream too."""
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.server.address = ("10.1.2.3", 80)
+    upstream = Placeholder(Server)
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx), hooks=False)
+        >> DataReceived(tctx.client, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(lambda ctx: http.HttpLayer(ctx, HTTPMode.transparent))
+        << OpenConnection(upstream)
+        >> reply(None)
+        << SendData(
+            upstream, b"CONNECT 10.1.2.3:80 HTTP/1.1\r\nHost: 10.1.2.3:80\r\n\r\n"
+        )
+        >> DataReceived(upstream, b"HTTP/1.1 200 Connection established\r\n\r\n")
+        << SendData(upstream, b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+        >> DataReceived(upstream, b"HTTP/1.1 204 No Content\r\n\r\n")
+        << SendData(tctx.client, b"HTTP/1.1 204 No Content\r\n\r\n")
+    )
+    assert upstream().address == ("proxy", 3128)
+
+
+def test_transparent_upstream_tls(tctx: Context):
+    """
+    TLS interception that needs the server first: the server TLS handshake runs inside the tunnel,
+    and the upstream's CONNECT hook (where upstream_auth adds credentials) is called.
+    """
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.server.address = ("10.1.2.3", 443)
+    # Normally set from the client's SNI by the tlsconfig addon.
+    tctx.server.sni = "example.com"
+    upstream = Placeholder(Server)
+    connect_flow = Placeholder(HTTPFlow)
+    server_hello = Placeholder(bytes)
+
+    tssl_client = SSLTest(sni=b"example.com")
+    with pytest.raises(ssl.SSLWantReadError):
+        tssl_client.do_handshake()
+
+    def server_first(client_hello: ClientHelloData) -> None:
+        client_hello.establish_server_tls_first = True
+
+    def tls_stack(ctx: Context) -> tls.ServerTLSLayer:
+        server_tls = tls.ServerTLSLayer(ctx)
+        server_tls.child_layer = tls.ClientTLSLayer(ctx)
+        return server_tls
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx))
+        >> DataReceived(tctx.client, tssl_client.bio_read())
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(tls_stack)
+        << TlsClienthelloHook(Placeholder())
+        >> reply(side_effect=server_first)
+        << OpenConnection(upstream)
+        >> reply(None)
+        << HttpConnectUpstreamHook(connect_flow)
+        >> reply()
+        << SendData(
+            upstream, b"CONNECT 10.1.2.3:443 HTTP/1.1\r\nHost: 10.1.2.3:443\r\n\r\n"
+        )
+        >> DataReceived(upstream, b"HTTP/1.1 200 Connection established\r\n\r\n")
+        << TlsStartServerHook(Placeholder())
+        >> reply_tls_start_server()
+        << SendData(upstream, server_hello)
+    )
+    assert upstream().address == ("proxy", 3128)
+    assert connect_flow().request.authority == "10.1.2.3:443"
+    # What went to the upstream after the CONNECT is the server-side TLS ClientHello.
+    assert tls.parse_client_hello(server_hello()).sni == "example.com"
+
+
+def test_transparent_upstream_udp_refused(tctx: Context):
+    """UDP can't go through a CONNECT, so it's refused rather than sent from this host."""
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.client.transport_protocol = "udp"
+    tctx.server.transport_protocol = "udp"
+    tctx.server.address = ("10.1.2.3", 443)
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx), logs=True)
+        << Log("Refusing UDP to 10.1.2.3:443: transparent_upstream can't carry UDP.")
+        << CloseConnection(tctx.client)
+        >> DataReceived(tctx.client, b"quic")
+        << None
+    )
+
+
+def test_transparent_upstream_tcp_dns(tctx: Context):
+    """
+    DNS over TCP stays under the tunnel. A query nothing answers locally (the dns_resolver addon
+    only answers A/AAAA itself) goes to the upstream rather than out from this host.
+    """
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.server.address = ("10.0.0.53", 53)
+    upstream = Placeholder(Server)
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx), hooks=False)
+        >> DataReceived(tctx.client, pack_message(tutils.tdnsreq(), "tcp"))
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(layers.DNSLayer)
+        << OpenConnection(upstream)
+        >> reply(None)
+        << SendData(
+            upstream, b"CONNECT 10.0.0.53:53 HTTP/1.1\r\nHost: 10.0.0.53:53\r\n\r\n"
+        )
+    )
+    assert upstream().address == ("proxy", 3128)
+
+
+def test_transparent_upstream_udp_dns(tctx: Context):
+    """DNS over UDP is still handled here, see the transparent_upstream option."""
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.client.transport_protocol = "udp"
+    tctx.server.transport_protocol = "udp"
+    tctx.server.address = ("10.0.0.53", 53)
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx))
+        >> DataReceived(tctx.client, b"query")
+        << NextLayerHook(Placeholder(NextLayer))
+    )
+    assert tctx.server.via is None
 
 
 CLIENT_HELLO = b"\x05\x01\x00"

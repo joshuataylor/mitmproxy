@@ -6,14 +6,18 @@ import sys
 from abc import ABCMeta
 from collections.abc import Callable
 from dataclasses import dataclass
+from logging import INFO
 
 from mitmproxy import connection
+from mitmproxy.net import server_spec
 from mitmproxy.proxy import commands
 from mitmproxy.proxy import events
 from mitmproxy.proxy import layer
 from mitmproxy.proxy.commands import StartHook
+from mitmproxy.proxy.layers.http import _upstream_proxy
 from mitmproxy.proxy.mode_specs import ReverseMode
 from mitmproxy.proxy.utils import expect
+from mitmproxy.utils import human
 
 if sys.version_info < (3, 11):
     from typing_extensions import assert_never
@@ -47,6 +51,8 @@ class DestinationKnown(layer.Layer, metaclass=ABCMeta):
             self.context.options.connection_strategy == "eager"
             and self.context.server.address
             and self.context.server.transport_protocol == "tcp"
+            # A connection through an upstream proxy is opened by the tunnel layer below us.
+            and not self.context.server.via
         ):
             err = yield commands.OpenConnection(self.context.server)
             if err:
@@ -90,11 +96,45 @@ class TransparentProxy(DestinationKnown):
     @expect(events.Start)
     def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
         assert self.context.server.address, "No server address set."
-        self.child_layer = layer.NextLayer(self.context)
+        if upstream := self.context.options.transparent_upstream:
+            if not (yield from self._setup_upstream(upstream)):
+                return
+        else:
+            self.child_layer = layer.NextLayer(self.context)
         err = yield from self.finish_start()
         if err:
             yield commands.CloseConnection(self.context.client)
 
+    def _setup_upstream(self, upstream: str) -> layer.CommandGenerator[bool]:
+        """
+        Put the connection inside a CONNECT tunnel to the `transparent_upstream` proxy.
+        Returns False if the connection was refused instead.
+        """
+        assert self.context.server.address
+        if self.context.server.transport_protocol == "udp":
+            if self.context.server.address[1] in DNS_PORTS:
+                # DNS is still answered here, see the transparent_upstream option.
+                self.child_layer = layer.NextLayer(self.context)
+                return True
+            host, port, *_ = self.context.server.address
+            yield commands.Log(
+                f"Refusing UDP to {human.format_address((host, port))}: "
+                f"transparent_upstream can't carry UDP.",
+                INFO,
+            )
+            yield commands.CloseConnection(self.context.client)
+            self._handle_event = self.done  # type: ignore
+            return False
+
+        self.context.server.via = server_spec.parse(upstream, default_scheme="http")
+        stack = _upstream_proxy.HttpUpstreamProxy.make(self.context, send_connect=True)
+        stack /= layer.NextLayer(self.context)
+        self.child_layer = stack[0]
+        return True
+
+
+DNS_PORTS = (53, 5353)
+"""Ports that the next layer treats as DNS (see the next_layer addon)."""
 
 SOCKS5_VERSION = 0x05
 

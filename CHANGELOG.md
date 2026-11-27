@@ -7,6 +7,9 @@
 
 ## Unreleased: mitmproxy next
 
+- Add the `transparent_upstream` option, which sends TCP connections from the WireGuard, local, TUN
+  and transparent modes through an upstream HTTP(S) proxy. UDP from those modes is refused while it
+  is set, except DNS, which mitmproxy still resolves itself.
 - Update aioquic to 1.9.0, which adds post-quantum key exchange and HelloRetryRequest support to
   QUIC. Cancelling an HTTP/3 request no longer cuts off a complete response the client has not
   acknowledged yet, and requests to an HTTP/3 server which sent GOAWAY fail straight away.

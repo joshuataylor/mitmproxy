@@ -89,6 +89,7 @@ export interface OptionsState {
     tls_version_client_min: string;
     tls_version_server_max: string;
     tls_version_server_min: string;
+    transparent_upstream: string | undefined;
     udp_hosts: string[];
     upstream_auth: string | undefined;
     upstream_cert: boolean;
@@ -199,6 +200,7 @@ export const defaultState: OptionsState = {
     tls_version_client_min: "TLS1_2",
     tls_version_server_max: "UNBOUNDED",
     tls_version_server_min: "TLS1_2",
+    transparent_upstream: undefined,
     udp_hosts: [],
     upstream_auth: undefined,
     upstream_cert: true,

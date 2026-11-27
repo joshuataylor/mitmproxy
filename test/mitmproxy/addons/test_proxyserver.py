@@ -233,6 +233,16 @@ def test_options():
         tctx.configure(ps, connect_addr="1.2.3.4")
         assert ps._connect_addr == ("1.2.3.4", 0)
 
+        with pytest.raises(exceptions.OptionsError, match="must be http"):
+            tctx.configure(ps, transparent_upstream="tcp://proxy:3128")
+        with pytest.raises(exceptions.OptionsError, match="Invalid server scheme"):
+            tctx.configure(ps, transparent_upstream="socks5://proxy:1080")
+        with pytest.raises(exceptions.OptionsError, match="transparent_upstream"):
+            tctx.configure(ps, transparent_upstream="http://proxy:invalid")
+        tctx.configure(ps, transparent_upstream="proxy:3128")
+        tctx.configure(ps, transparent_upstream="https://proxy:3128")
+        tctx.configure(ps, transparent_upstream=None)
+
         with pytest.raises(exceptions.OptionsError):
             tctx.configure(ps, mode=["invalid!"])
         with pytest.raises(exceptions.OptionsError):

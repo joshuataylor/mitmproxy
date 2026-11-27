@@ -25,6 +25,7 @@ from mitmproxy import udp
 from mitmproxy import websocket
 from mitmproxy.connection import Address
 from mitmproxy.flow import Flow
+from mitmproxy.net import server_spec
 from mitmproxy.proxy import events
 from mitmproxy.proxy import mode_specs
 from mitmproxy.proxy import server_hooks
@@ -221,6 +222,18 @@ class Proxyserver(ServerManager):
             None,
             """Set the local IP address that mitmproxy should use when connecting to upstream servers.""",
         )
+        loader.add_option(
+            "transparent_upstream",
+            Optional[str],
+            None,
+            """
+            Send TCP connections from the transparent, wireguard, local and tun modes through this
+            HTTP(S) proxy with a CONNECT request, e.g. http://proxy.example.com:3128.
+            UDP can't be carried this way and is refused, except DNS, which mitmproxy still
+            resolves or forwards from this host. The server connection is only opened once it is
+            needed, as with connection_strategy=lazy.
+            """,
+        )
 
     def running(self):
         self.is_running = True
@@ -254,6 +267,20 @@ class Proxyserver(ServerManager):
             except ValueError:
                 raise exceptions.OptionsError(
                     f"Invalid value for connect_addr: {ctx.options.connect_addr!r}. Specify a valid IP address."
+                )
+        if "transparent_upstream" in updated and ctx.options.transparent_upstream:
+            try:
+                scheme, _ = server_spec.parse(
+                    ctx.options.transparent_upstream, default_scheme="http"
+                )
+            except ValueError as e:
+                raise exceptions.OptionsError(
+                    f"Invalid value for transparent_upstream: {ctx.options.transparent_upstream!r} ({e})"
+                )
+            if scheme not in ("http", "https"):
+                raise exceptions.OptionsError(
+                    f"Invalid value for transparent_upstream: {ctx.options.transparent_upstream!r}. "
+                    f"The upstream proxy must be http:// or https://."
                 )
         if "mode" in updated or "server" in updated:
             # Make sure that all modes are syntactically valid...

@@ -156,6 +156,10 @@ For more complex network layouts it might also be necessary to override the
 automatically detected `Endpoint` IP address (i.e. the address of the host on
 which mitmproxy and its WireGuard server are running).
 
+#### Upstream proxy
+
+To send WireGuard clients' connections through another HTTP(S) proxy, see [Upstream Proxy for Transparent Modes](#upstream-proxy-for-transparent-modes).
+
 ### Limitations
 
 #### Transparently proxying mitmproxy host traffic
@@ -428,6 +432,25 @@ mitmproxy supports both explicit HTTP and explicit HTTPS in upstream
 proxy mode. You could in theory chain multiple mitmproxy instances in a
 row, but that doesn't make any sense in practice (i.e. outside of our
 tests).
+
+### Upstream Proxy for Transparent Modes
+
+```shell
+mitmdump --mode wireguard --set transparent_upstream=http://example.com:8081
+```
+
+Upstream mode only applies to clients that use mitmproxy as an explicit HTTP proxy.
+To send the connections captured by the [WireGuard](#wireguard), [local capture](#local-capture), [TUN](#tun-interface) or [transparent](#transparent-proxy) modes through an upstream HTTP(S) proxy, set the `transparent_upstream` option.
+mitmproxy then opens every TCP connection from those modes with a `CONNECT` request to the upstream proxy, whether it is intercepted or passed through unchanged.
+`upstream_auth` adds credentials to that `CONNECT` request.
+
+There are some limits:
+
+- UDP can't be sent through an HTTP `CONNECT` tunnel, so UDP connections are refused.
+  Clients that tried HTTP/3 (QUIC) usually fall back to HTTP/1.1 or HTTP/2 over TCP.
+- DNS over UDP (ports 53 and 5353) is the exception: mitmproxy still resolves or forwards it from its own host, not through the upstream proxy.
+- DNS over TCP goes through the upstream proxy like any other TCP connection. The one exception is the A and AAAA queries sent to WireGuard mode's resolver at `10.0.0.53`, which mitmproxy answers itself.
+- Server connections are only opened once they are needed, as with `connection_strategy=lazy`.
 
 ## SOCKS Proxy
 
