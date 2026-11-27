@@ -16,6 +16,7 @@ from mitmproxy.proxy import layer
 from mitmproxy.proxy.commands import StartHook
 from mitmproxy.proxy.layers.http import _upstream_proxy
 from mitmproxy.proxy.mode_specs import ReverseMode
+from mitmproxy.proxy.mode_specs import WireGuardMode
 from mitmproxy.proxy.utils import expect
 from mitmproxy.utils import human
 
@@ -111,6 +112,13 @@ class TransparentProxy(DestinationKnown):
         Returns False if the connection was refused instead.
         """
         assert self.context.server.address
+        if (
+            isinstance(self.context.client.proxy_mode, WireGuardMode)
+            and self.context.server.address == WIREGUARD_DNS
+        ):
+            # WireGuard mode's resolver is mitmproxy itself, so it stays local over TCP too.
+            self.child_layer = layer.NextLayer(self.context)
+            return True
         if self.context.server.transport_protocol == "udp":
             if self.context.server.address[1] in DNS_PORTS:
                 # DNS is still answered here, see the transparent_upstream option.
@@ -135,6 +143,8 @@ class TransparentProxy(DestinationKnown):
 
 DNS_PORTS = (53, 5353)
 """Ports that the next layer treats as DNS (see the next_layer addon)."""
+WIREGUARD_DNS = ("10.0.0.53", 53)
+"""The resolver WireGuard mode's client configs name (see the dns_resolver addon)."""
 
 SOCKS5_VERSION = 0x05
 

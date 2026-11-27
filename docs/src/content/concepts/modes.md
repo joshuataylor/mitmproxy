@@ -449,7 +449,7 @@ There are some limits:
 - UDP can't be sent through an HTTP `CONNECT` tunnel, so UDP connections are refused.
   Clients that tried HTTP/3 (QUIC) usually fall back to HTTP/1.1 or HTTP/2 over TCP.
 - DNS over UDP (ports 53 and 5353) is the exception: mitmproxy still resolves or forwards it from its own host, not through the upstream proxy.
-- DNS over TCP goes through the upstream proxy like any other TCP connection. The one exception is the A and AAAA queries sent to WireGuard mode's resolver at `10.0.0.53`, which mitmproxy answers itself.
+- DNS over TCP goes through the upstream proxy like any other TCP connection, except to WireGuard mode's resolver at `10.0.0.53`. That resolver is mitmproxy itself, so DNS to it is handled on this host over TCP as well as UDP.
 - Server connections are only opened once they are needed, as with `connection_strategy=lazy`.
 
 ## SOCKS Proxy

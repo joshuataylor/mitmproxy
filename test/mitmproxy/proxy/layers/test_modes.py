@@ -543,12 +543,9 @@ def test_transparent_upstream_udp_refused(tctx: Context):
 
 
 def test_transparent_upstream_tcp_dns(tctx: Context):
-    """
-    DNS over TCP stays under the tunnel. A query nothing answers locally (the dns_resolver addon
-    only answers A/AAAA itself) goes to the upstream rather than out from this host.
-    """
+    """DNS over TCP to a resolver out there goes through the upstream, like any TCP connection."""
     tctx.options.transparent_upstream = "http://proxy:3128"
-    tctx.server.address = ("10.0.0.53", 53)
+    tctx.server.address = ("192.0.2.53", 53)
     upstream = Placeholder(Server)
 
     assert (
@@ -559,10 +556,28 @@ def test_transparent_upstream_tcp_dns(tctx: Context):
         << OpenConnection(upstream)
         >> reply(None)
         << SendData(
-            upstream, b"CONNECT 10.0.0.53:53 HTTP/1.1\r\nHost: 10.0.0.53:53\r\n\r\n"
+            upstream, b"CONNECT 192.0.2.53:53 HTTP/1.1\r\nHost: 192.0.2.53:53\r\n\r\n"
         )
     )
     assert upstream().address == ("proxy", 3128)
+
+
+def test_transparent_upstream_wireguard_dns_tcp(tctx: Context):
+    """WireGuard mode's resolver is mitmproxy itself, so DNS over TCP to it isn't tunnelled."""
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.client.proxy_mode = ProxyMode.parse("wireguard")
+    tctx.options.connection_strategy = "lazy"
+    tctx.server.address = ("10.0.0.53", 53)
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx), hooks=False)
+        >> DataReceived(tctx.client, pack_message(tutils.tdnsreq(), "tcp"))
+        << NextLayerHook(Placeholder(NextLayer))
+        >> reply_next_layer(layers.DNSLayer)
+        # A query nothing answered goes to the server as addressed, not to the upstream.
+        << OpenConnection(tctx.server)
+    )
+    assert tctx.server.via is None
 
 
 def test_transparent_upstream_udp_dns(tctx: Context):
