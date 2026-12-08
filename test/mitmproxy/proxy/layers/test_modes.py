@@ -536,7 +536,26 @@ def test_transparent_upstream_udp_refused(tctx: Context):
     assert (
         Playbook(modes.TransparentProxy(tctx), logs=True)
         << Log("Refusing UDP to 10.1.2.3:443: transparent_upstream can't carry UDP.")
+        # The client has no connection handler during Start, so it's closed on the next event.
+        >> DataReceived(tctx.client, b"quic")
         << CloseConnection(tctx.client)
+        >> DataReceived(tctx.client, b"quic")
+        << None
+    )
+
+
+def test_transparent_upstream_udp_refused_closed_first(tctx: Context):
+    """A refused UDP client that goes away before sending more needs no close."""
+    tctx.options.transparent_upstream = "http://proxy:3128"
+    tctx.client.transport_protocol = "udp"
+    tctx.server.transport_protocol = "udp"
+    tctx.server.address = ("10.1.2.3", 443)
+
+    assert (
+        Playbook(modes.TransparentProxy(tctx), logs=True)
+        << Log("Refusing UDP to 10.1.2.3:443: transparent_upstream can't carry UDP.")
+        >> ConnectionClosed(tctx.client)
+        << None
         >> DataReceived(tctx.client, b"quic")
         << None
     )

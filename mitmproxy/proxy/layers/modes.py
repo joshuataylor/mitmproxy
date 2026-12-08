@@ -130,8 +130,9 @@ class TransparentProxy(DestinationKnown):
                 f"transparent_upstream can't carry UDP.",
                 INFO,
             )
-            yield commands.CloseConnection(self.context.client)
-            self._handle_event = self.done  # type: ignore
+            # The client's connection handler only exists once Start has been handled,
+            # so closing the client here would fail. Close it on the next event instead.
+            self._handle_event = self._refused  # type: ignore
             return False
 
         self.context.server.via = server_spec.parse(upstream, default_scheme="http")
@@ -139,6 +140,16 @@ class TransparentProxy(DestinationKnown):
         stack /= layer.NextLayer(self.context)
         self.child_layer = stack[0]
         return True
+
+    @expect(events.DataReceived, events.ConnectionClosed)
+    def _refused(self, event: events.Event) -> layer.CommandGenerator[None]:
+        """Close a refused client on the first event after Start, then ignore the rest."""
+        self._handle_event = self.done  # type: ignore
+        if (
+            isinstance(event, events.DataReceived)
+            and event.connection == self.context.client
+        ):
+            yield commands.CloseConnection(self.context.client)
 
 
 DNS_PORTS = (53, 5353)
