@@ -34,6 +34,9 @@ connection.
 At the moment, mitmproxy supports transparent proxying on OSX Lion and above,
 and all current flavors of Linux.
 
+To send transparently proxied connections on to another HTTP(S) proxy, see
+[Upstream Proxy for Transparent Modes]({{< relref "/concepts/modes#upstream-proxy-for-transparent-modes" >}}).
+
 ## Linux
 
 On Linux, mitmproxy integrates with the iptables redirection mechanism to
