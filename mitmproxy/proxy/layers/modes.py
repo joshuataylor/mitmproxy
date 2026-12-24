@@ -6,14 +6,20 @@ import sys
 from abc import ABCMeta
 from collections.abc import Callable
 from dataclasses import dataclass
+from logging import INFO
 
 from mitmproxy import connection
+from mitmproxy.net import server_spec
 from mitmproxy.proxy import commands
 from mitmproxy.proxy import events
 from mitmproxy.proxy import layer
 from mitmproxy.proxy.commands import StartHook
+from mitmproxy.proxy.layers.dns import DNSLayer
+from mitmproxy.proxy.layers.http import _upstream_proxy
 from mitmproxy.proxy.mode_specs import ReverseMode
+from mitmproxy.proxy.mode_specs import WireGuardMode
 from mitmproxy.proxy.utils import expect
+from mitmproxy.utils import human
 
 if sys.version_info < (3, 11):
     from typing_extensions import assert_never
@@ -47,6 +53,7 @@ class DestinationKnown(layer.Layer, metaclass=ABCMeta):
             self.context.options.connection_strategy == "eager"
             and self.context.server.address
             and self.context.server.transport_protocol == "tcp"
+            and not self._is_wireguard_resolver()
         ):
             err = yield commands.OpenConnection(self.context.server)
             if err:
@@ -56,6 +63,13 @@ class DestinationKnown(layer.Layer, metaclass=ABCMeta):
         self._handle_event = self.child_layer.handle_event  # type: ignore
         yield from self.child_layer.handle_event(events.Start())
         return None
+
+    def _is_wireguard_resolver(self) -> bool:
+        """WireGuard mode's resolver is mitmproxy itself, so there is no server to connect to."""
+        return (
+            isinstance(self.context.client.proxy_mode, WireGuardMode)
+            and self.context.server.address == WIREGUARD_DNS
+        )
 
     @expect(events.DataReceived, events.ConnectionClosed)
     def done(self, _) -> layer.CommandGenerator[None]:
@@ -90,11 +104,89 @@ class TransparentProxy(DestinationKnown):
     @expect(events.Start)
     def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
         assert self.context.server.address, "No server address set."
+        upstream = self.context.options.transparent_upstream
+        if upstream:
+            yield from self._start_upstream(upstream)
+            return
         self.child_layer = layer.NextLayer(self.context)
         err = yield from self.finish_start()
         if err:
             yield commands.CloseConnection(self.context.client)
 
+    def _start_upstream(self, upstream: str) -> layer.CommandGenerator[None]:
+        """
+        Put a TCP connection inside a CONNECT tunnel to the `transparent_upstream` proxy.
+        UDP can't be tunnelled, so it's refused unless it's DNS.
+        DNS over UDP, and over TCP to WireGuard mode's resolver, is handled on this host.
+        """
+        assert self.context.server.address
+        if self.context.server.transport_protocol == "udp":
+            if self.context.server.address[1] not in DNS_PORTS:
+                host, port, *_ = self.context.server.address
+                yield commands.Log(
+                    f"Refusing UDP to {human.format_address((host, port))}: "
+                    f"transparent_upstream can't carry UDP.",
+                    INFO,
+                )
+                # The client's connection handler only exists once Start has been handled,
+                # so closing the client here would fail. Close it on the next event instead.
+                self._handle_event = self._refused  # type: ignore
+                return
+            # DNS is still answered here, see the transparent_upstream option.
+            # Don't ask for the next layer: it could pick QUIC or raw UDP, which would then
+            # be sent from this host.
+            self.child_layer = DNSLayer(self.context)
+        elif self._is_wireguard_resolver():
+            # Don't ask for the next layer here either: tcp_hosts could pick raw TCP, which
+            # would then be sent to the resolver's address from this host.
+            self.child_layer = DNSLayer(self.context)
+        else:
+            self.context.server.via = server_spec.parse(upstream, default_scheme="http")
+            stack = _upstream_proxy.HttpUpstreamProxy.make(
+                self.context, send_connect=True
+            )
+            stack /= TunnelledDestination(self.context)
+            self.child_layer = stack[0]
+
+        self._handle_event = self.child_layer.handle_event  # type: ignore
+        yield from self.child_layer.handle_event(events.Start())
+
+    @expect(events.DataReceived, events.ConnectionClosed)
+    def _refused(self, event: events.Event) -> layer.CommandGenerator[None]:
+        """Close a refused client on the first event after Start, then ignore the rest."""
+        self._handle_event = self.done  # type: ignore
+        if (
+            isinstance(event, events.DataReceived)
+            and event.connection == self.context.client
+        ):
+            yield commands.CloseConnection(self.context.client)
+
+
+class TunnelledDestination(DestinationKnown):
+    """
+    Sits inside the tunnel to the `transparent_upstream` proxy, so that an eager server connection
+    is opened through the tunnel and not directly.
+    """
+
+    @expect(events.Start)
+    def _handle_event(self, event: events.Event) -> layer.CommandGenerator[None]:
+        self.child_layer = layer.NextLayer(self.context)
+        err = yield from self.finish_start()
+        if err:
+            assert self.context.server.address
+            host, port, *_ = self.context.server.address
+            yield commands.Log(
+                f"Unable to connect to {human.format_address((host, port))} "
+                f"through transparent_upstream: {err}",
+                INFO,
+            )
+            yield commands.CloseConnection(self.context.client)
+
+
+DNS_PORTS = (53, 5353)
+"""Ports that the next layer treats as DNS (see the next_layer addon)."""
+WIREGUARD_DNS = ("10.0.0.53", 53)
+"""The resolver WireGuard mode's client configs name (see the dns_resolver addon)."""
 
 SOCKS5_VERSION = 0x05
 

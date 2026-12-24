@@ -34,6 +34,7 @@ from mitmproxy.addons.tlsconfig import TlsConfig
 from mitmproxy.connection import Address
 from mitmproxy.proxy import layers
 from mitmproxy.proxy import server_hooks
+from mitmproxy.proxy.mode_specs import ProxyMode
 from mitmproxy.test import taddons
 from mitmproxy.test import tflow
 from mitmproxy.test.tflow import tclient_conn
@@ -217,6 +218,49 @@ async def test_self_connect():
         await _wait_for_connection_closes(ps)
 
 
+@pytest.mark.parametrize(
+    "mode,upstream,transport_protocol,port_offset,refused",
+    [
+        pytest.param("transparent", "http://proxy:3128", "tcp", 0, True, id="refused"),
+        pytest.param("wireguard", "http://proxy:3128", "tcp", 0, True, id="wireguard"),
+        pytest.param("transparent", None, "tcp", 0, False, id="option unset"),
+        pytest.param("regular", "http://proxy:3128", "tcp", 0, False, id="regular"),
+        pytest.param("wireguard", "http://proxy:3128", "udp", 0, False, id="udp"),
+        pytest.param(
+            "transparent", "http://proxy:3128", "tcp", 1, False, id="other port"
+        ),
+    ],
+)
+async def test_self_connect_transparent_upstream(
+    caplog, mode, upstream, transport_protocol, port_offset, refused
+):
+    """server_connect doesn't see the destination here, so the client is refused instead."""
+    ps = Proxyserver()
+    with taddons.context(ps) as tctx:
+        tctx.configure(
+            ps,
+            listen_host="127.0.0.1",
+            listen_port=0,
+            transparent_upstream=upstream,
+        )
+        assert await ps.setup_servers()
+        ps.running()
+        host, port, *_ = ps.servers["regular"].listen_addrs[0]
+
+        client = tclient_conn()
+        client.proxy_mode = ProxyMode.parse(mode)
+        client.transport_protocol = transport_protocol
+        client.sockname = (host, port + port_offset)
+        ps.client_connected(client)
+
+        assert bool(client.error) == refused
+        assert ("is mitmproxy itself" in caplog.text) == refused
+
+        tctx.configure(ps, server=False)
+        assert await ps.setup_servers()
+        await _wait_for_connection_closes(ps)
+
+
 def test_options():
     ps = Proxyserver()
     with taddons.context(ps) as tctx:
@@ -232,6 +276,16 @@ def test_options():
             tctx.configure(ps, connect_addr="invalid")
         tctx.configure(ps, connect_addr="1.2.3.4")
         assert ps._connect_addr == ("1.2.3.4", 0)
+
+        with pytest.raises(exceptions.OptionsError, match="must be http"):
+            tctx.configure(ps, transparent_upstream="tcp://proxy:3128")
+        with pytest.raises(exceptions.OptionsError, match="Invalid server scheme"):
+            tctx.configure(ps, transparent_upstream="socks5://proxy:1080")
+        with pytest.raises(exceptions.OptionsError, match="transparent_upstream"):
+            tctx.configure(ps, transparent_upstream="http://proxy:invalid")
+        tctx.configure(ps, transparent_upstream="proxy:3128")
+        tctx.configure(ps, transparent_upstream="https://proxy:3128")
+        tctx.configure(ps, transparent_upstream=None)
 
         with pytest.raises(exceptions.OptionsError):
             tctx.configure(ps, mode=["invalid!"])

@@ -9,6 +9,9 @@
 
 - Fix a crash when a second DNS query arrives over the same TCP connection after the connection to
   the DNS server could not be opened. The second query now gets a `SERVFAIL` response as well.
+- Add the `transparent_upstream` option, which sends TCP connections from the WireGuard, local, TUN
+  and transparent modes through an upstream HTTP(S) proxy. UDP from those modes is refused while it
+  is set, except DNS, which mitmproxy still resolves or forwards from its own host.
 - Fix `cut`, `cut.save` and `cut.clip` returning empty values for cut specs that have a space after
   a comma, such as `request.method, request.url`.
   ([#8717](https://github.com/mitmproxy/mitmproxy/pull/8717), @amdadulbari)

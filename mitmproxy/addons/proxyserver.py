@@ -24,7 +24,9 @@ from mitmproxy import tcp
 from mitmproxy import udp
 from mitmproxy import websocket
 from mitmproxy.connection import Address
+from mitmproxy.connection import Client
 from mitmproxy.flow import Flow
+from mitmproxy.net import server_spec
 from mitmproxy.proxy import events
 from mitmproxy.proxy import mode_specs
 from mitmproxy.proxy import server_hooks
@@ -221,6 +223,17 @@ class Proxyserver(ServerManager):
             None,
             """Set the local IP address that mitmproxy should use when connecting to upstream servers.""",
         )
+        loader.add_option(
+            "transparent_upstream",
+            Optional[str],
+            None,
+            """
+            Send TCP connections from the transparent, wireguard, local and tun modes through this
+            HTTP(S) proxy with a CONNECT request, e.g. http://proxy.example.com:3128.
+            UDP can't be carried this way and is refused, except DNS on ports 53 and 5353, which
+            mitmproxy still resolves or forwards from this host.
+            """,
+        )
 
     def running(self):
         self.is_running = True
@@ -254,6 +267,20 @@ class Proxyserver(ServerManager):
             except ValueError:
                 raise exceptions.OptionsError(
                     f"Invalid value for connect_addr: {ctx.options.connect_addr!r}. Specify a valid IP address."
+                )
+        if "transparent_upstream" in updated and ctx.options.transparent_upstream:
+            try:
+                scheme, _ = server_spec.parse(
+                    ctx.options.transparent_upstream, default_scheme="http"
+                )
+            except ValueError as e:
+                raise exceptions.OptionsError(
+                    f"Invalid value for transparent_upstream: {ctx.options.transparent_upstream!r} ({e})"
+                )
+            if scheme not in ("http", "https"):
+                raise exceptions.OptionsError(
+                    f"Invalid value for transparent_upstream: {ctx.options.transparent_upstream!r}. "
+                    f"The upstream proxy must be http:// or https://."
                 )
         if "mode" in updated or "server" in updated:
             # Make sure that all modes are syntactically valid...
@@ -373,24 +400,49 @@ class Proxyserver(ServerManager):
         except ValueError as e:
             logger.warning(str(e))
 
+    def client_connected(self, client: Client):
+        # With transparent_upstream, server_connect only sees the upstream proxy's address,
+        # so check where the client wanted to go here.
+        if (
+            ctx.options.transparent_upstream
+            and client.transport_protocol == "tcp"
+            and isinstance(
+                client.proxy_mode,
+                (
+                    mode_specs.TransparentMode,
+                    mode_specs.WireGuardMode,
+                    mode_specs.LocalMode,
+                    mode_specs.TunMode,
+                ),
+            )
+            # In these modes, sockname is the original destination.
+            and self._is_self_connect(client.sockname, client.transport_protocol)
+        ):
+            logger.warning(
+                f"Client connection from {human.format_address(client.peername)} killed: "
+                f"its destination {human.format_address(client.sockname)} is mitmproxy itself."
+            )
+            client.error = "Connection to mitmproxy itself."
+
     def server_connect(self, data: server_hooks.ServerConnectionHookData):
         if data.server.sockname is None:
             data.server.sockname = self._connect_addr
 
         # Prevent mitmproxy from recursively connecting to itself.
         assert data.server.address
-        connect_host, connect_port, *_ = data.server.address
+        if self._is_self_connect(data.server.address, data.server.transport_protocol):
+            data.server.error = (
+                "Request destination unknown. "
+                "Unable to figure out where this request should be forwarded to."
+            )
 
-        for server in self.servers:
-            for listen_host, listen_port, *_ in server.listen_addrs:
-                self_connect = (
-                    connect_port == listen_port
-                    and connect_host in ("localhost", "127.0.0.1", "::1", listen_host)
-                    and server.mode.transport_protocol == data.server.transport_protocol
-                )
-                if self_connect:
-                    data.server.error = (
-                        "Request destination unknown. "
-                        "Unable to figure out where this request should be forwarded to."
-                    )
-                    return
+    def _is_self_connect(self, address: Address, transport_protocol: str) -> bool:
+        """Check if a connection to this address would end up at one of our own servers."""
+        connect_host, connect_port, *_ = address
+        return any(
+            connect_port == listen_port
+            and connect_host in ("localhost", "127.0.0.1", "::1", listen_host)
+            and server.mode.transport_protocol == transport_protocol
+            for server in self.servers
+            for listen_host, listen_port, *_ in server.listen_addrs
+        )
