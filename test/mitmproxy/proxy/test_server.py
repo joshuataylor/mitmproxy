@@ -73,6 +73,93 @@ async def test_open_connection(result, monkeypatch):
     assert server_disconnected.called == (result == "success")
 
 
+class ReopenLayer(layer.Layer):
+    """Opens the server connection again each time it fails, up to `attempts` times."""
+
+    attempts = 2
+    errors: list[str | None]
+
+    def __init__(self, context):
+        super().__init__(context)
+        self.errors = []
+
+    def _handle_event(self, event: Event) -> layer.CommandGenerator[None]:
+        if isinstance(event, Start):
+            while len(self.errors) < self.attempts:
+                err = yield commands.OpenConnection(self.context.server)
+                self.errors.append(err)
+                if not err:
+                    break
+
+
+@pytest.mark.parametrize("result", ("no_address", "killed", "failed"))
+async def test_reopen_connection_after_failure(result, monkeypatch, caplog):
+    """A layer can open the same connection again after it failed to open."""
+    handler = MockConnectionHandler()
+    handler.layer = ReopenLayer(handler.layer.context)
+    handler.layer.context.server = Server(address=("server", 1234))
+    open_connection = mock.AsyncMock(side_effect=OSError("refused"))
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+
+    match result:
+        case "no_address":
+            handler.layer.context.server.address = None
+        case "killed":
+
+            def _kill(d: server_hooks.ServerConnectionHookData) -> None:
+                d.server.error = "do not connect"
+
+            handler.hook_handlers["server_connect"].side_effect = _kill
+
+    await handler.server_event(Start())
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+    assert "mitmproxy has crashed" not in caplog.text
+    assert len(handler.layer.errors) == 2
+    assert all(handler.layer.errors)
+    # The failed server keeps its error, so the second attempt is refused without dialling again.
+    assert open_connection.call_count == (1 if result == "failed" else 0)
+    assert handler.layer.context.server not in handler.transports
+
+
+async def test_reopen_connection_on_client_disconnect(monkeypatch, caplog):
+    """A connection that a layer opens while the others are being cancelled is waited for as well."""
+    open_started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def open_connection(*_, **__):
+        open_started.set()
+        await never.wait()
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+
+    client_done = asyncio.Event()
+
+    async def read(_):
+        await client_done.wait()
+        return b""
+
+    handler = MockConnectionHandler()
+    reader = handler.transports[handler.client].reader
+    assert isinstance(reader, mock.Mock)
+    reader.read = read
+    handler.layer = ReopenLayer(handler.layer.context)
+    handler.layer.context.server = Server(address=("server", 1234))
+
+    task = asyncio.create_task(handler.handle_client())
+    await open_started.wait()
+    client_done.set()
+    await asyncio.wait_for(task, 1)
+
+    assert "mitmproxy has crashed" not in caplog.text
+    assert handler.layer.errors == [
+        "client disconnected",
+        "Connection killed: client disconnected",
+    ]
+    assert handler.layer.context.server not in handler.transports
+
+
 async def test_no_reentrancy(capsys):
     class ReentrancyTestLayer(layer.Layer):
         def handle_event(self, event: Event) -> layer.CommandGenerator[None]:

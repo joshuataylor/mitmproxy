@@ -171,17 +171,22 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
 
         if self.transports:
             self.log("closing transports...", logging.DEBUG)
-            for io in self.transports.values():
-                if io.handler:
-                    io.handler.cancel("client disconnected")
-            await asyncio.wait(
-                [x.handler for x in self.transports.values() if x.handler]
-            )
+            # A layer may open another connection when it learns that one of these was cancelled,
+            # so repeat until none is left running.
+            while handlers := [
+                io.handler
+                for io in self.transports.values()
+                if io.handler and not io.handler.done()
+            ]:
+                for handler in handlers:
+                    handler.cancel("client disconnected")
+                await asyncio.wait(handlers)
             self.log("transports closed!", logging.DEBUG)
 
     async def open_connection(self, command: commands.OpenConnection) -> None:
         if not command.connection.address:
             self.log(f"Cannot open connection, no hostname given.")
+            self._open_connection_failed(command.connection)
             await self.server_event(
                 events.OpenConnectionCompleted(
                     command, f"Cannot open connection, no hostname given."
@@ -198,6 +203,7 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
                 f"server connection to {human.format_address(command.connection.address)} killed before connect: {err}"
             )
             await self.handle_hook(server_hooks.ServerConnectErrorHook(hook_data))
+            self._open_connection_failed(command.connection)
             await self.server_event(
                 events.OpenConnectionCompleted(command, f"Connection killed: {err}")
             )
@@ -227,6 +233,7 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
                 self.log(f"error establishing server connection: {err}")
                 command.connection.error = err
                 await self.handle_hook(server_hooks.ServerConnectErrorHook(hook_data))
+                self._open_connection_failed(command.connection)
                 await self.server_event(events.OpenConnectionCompleted(command, err))
                 if isinstance(e, asyncio.CancelledError):
                     # From https://docs.python.org/3/library/asyncio-exceptions.html#asyncio.CancelledError:
@@ -263,6 +270,13 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
                     await self.handle_hook(
                         server_hooks.ServerDisconnectedHook(hook_data)
                     )
+
+    def _open_connection_failed(self, connection: Connection) -> None:
+        """
+        Forget a connection that could not be opened, before the layer is told about it.
+        The layer may then try to open the same connection again.
+        """
+        self.transports.pop(connection, None)
 
     async def wakeup(self, request: commands.RequestWakeup) -> None:
         await asyncio.sleep(request.delay)
@@ -390,14 +404,15 @@ class ConnectionHandler(metaclass=abc.ABCMeta):
                 for command in layer_commands:
                     if isinstance(command, commands.OpenConnection):
                         assert command.connection not in self.transports
-                        handler = asyncio_utils.create_task(
+                        # Register the connection first: with an eager task factory,
+                        # open_connection() can run up to a failure before create_task() returns.
+                        io = ConnectionIO()
+                        self.transports[command.connection] = io
+                        io.handler = asyncio_utils.create_task(
                             self.open_connection(command),
                             name=f"server connection handler {command.connection.address}",
                             keep_ref=False,
                             client=self.client.peername,
-                        )
-                        self.transports[command.connection] = ConnectionIO(
-                            handler=handler
                         )
                     elif isinstance(command, commands.RequestWakeup):
                         task = asyncio_utils.create_task(
